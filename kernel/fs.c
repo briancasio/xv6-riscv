@@ -25,6 +25,7 @@
 // there should be one superblock per disk device, but we run with
 // only one device
 struct superblock sb;
+struct sleeplock renamelock;
 
 // Read the super block.
 static void
@@ -186,8 +187,10 @@ iinit()
   int i = 0;
 
   initlock(&itable.lock, "itable");
+  initsleeplock(&renamelock, "rename");
   for (i = 0; i < NINODE; i++) {
     initsleeplock(&itable.inode[i].lock, "inode");
+    initsleeplock(&itable.inode[i].writelock, "file write");
   }
 }
 
@@ -436,13 +439,14 @@ bmap(struct inode *ip, uint bn)
 
   if (bn < NINDIRECT) {
     // Load indirect block, allocating if necessary.
-    if ((addr = ip->addrs[NDIRECT]) == 0) {
+    int newindirect = ip->addrs[NDIRECT] == 0;
+    if (newindirect) {
       addr = balloc(ip->dev);
       if (addr == 0)
         return 0;
       ip->addrs[NDIRECT] = addr;
     }
-    bp = bread(ip->dev, addr);
+    bp = bread(ip->dev, ip->addrs[NDIRECT]);
     a = (uint *)bp->data;
     if ((addr = a[bn]) == 0) {
       addr = balloc(ip->dev);
@@ -452,6 +456,10 @@ bmap(struct inode *ip, uint bn)
       }
     }
     brelse(bp);
+    if (addr == 0 && newindirect) {
+      bfree(ip->dev, ip->addrs[NDIRECT]);
+      ip->addrs[NDIRECT] = 0;
+    }
     return addr;
   }
 

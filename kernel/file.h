@@ -3,6 +3,7 @@ struct file {
   int ref; // reference count
   char readable;
   char writable;
+  char append;       // FD_INODE: write at the current end of the file
   struct pipe *pipe; // FD_PIPE
   struct inode *ip;  // FD_INODE and FD_DEVICE
   uint off;          // FD_INODE
@@ -19,6 +20,7 @@ struct inode {
   uint inum;             // Inode number
   int ref;               // Reference count
   struct sleeplock lock; // protects everything below here
+  struct sleeplock writelock; // serializes whole write calls and truncation
   int valid;             // inode has been read from disk?
 
   short type; // copy of disk inode
@@ -36,5 +38,7 @@ struct devsw {
 };
 
 extern struct devsw devsw[];
+// Serializes rename and unlink before either operation locks directories.
+extern struct sleeplock renamelock;
 
 #define CONSOLE 1

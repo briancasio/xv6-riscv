@@ -61,7 +61,7 @@ OBJCOPY = $(TOOLPREFIX)objcopy
 OBJDUMP = $(TOOLPREFIX)objdump
 
 # Deterministic builds.
-DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
+DETFLAGS = "-ffile-prefix-map=$(CURDIR)=."
 
 CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += $(DETFLAGS)
@@ -130,8 +130,10 @@ mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
 .PRECIOUS: %.o
 
 UPROGS=\
+	$U/_appendtest\
 	$U/_cat\
 	$U/_echo\
+	$U/_fstest\
 	$U/_forktest\
 	$U/_grep\
 	$U/_init\
@@ -139,6 +141,7 @@ UPROGS=\
 	$U/_ln\
 	$U/_ls\
 	$U/_mkdir\
+	$U/_mv\
 	$U/_rm\
 	$U/_sh\
 	$U/_stressfs\

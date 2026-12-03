@@ -198,22 +198,16 @@ isdirempty(struct inode *dp)
   return 1;
 }
 
-uint64
-sys_unlink(void)
+static int
+unlinkpath(char *path)
 {
   struct inode *ip, *dp;
   struct dirent de;
-  char name[DIRSIZ], path[MAXPATH];
+  char name[DIRSIZ];
   uint off;
 
-  if (argstr(0, path, MAXPATH) < 0)
+  if ((dp = nameiparent(path, name)) == 0)
     return -1;
-
-  begin_op();
-  if ((dp = nameiparent(path, name)) == 0) {
-    end_op();
-    return -1;
-  }
 
   ilock(dp);
 
@@ -245,14 +239,26 @@ sys_unlink(void)
   iupdate(ip);
   iunlockput(ip);
 
-  end_op();
-
   return 0;
 
 bad:
   iunlockput(dp);
-  end_op();
   return -1;
+}
+
+uint64
+sys_unlink(void)
+{
+  char path[MAXPATH];
+  if (argstr(0, path, MAXPATH) < 0)
+    return -1;
+
+  begin_op();
+  acquiresleep(&renamelock);
+  int result = unlinkpath(path);
+  releasesleep(&renamelock);
+  end_op();
+  return result;
 }
 
 static struct inode *
@@ -379,17 +385,26 @@ sys_open(void)
   } else {
     f->type = FD_INODE;
     f->off = 0;
+    f->append = (omode & O_APPEND) != 0;
   }
   f->ip = ip;
   f->readable = !(omode & O_WRONLY);
   f->writable = (omode & O_WRONLY) || (omode & O_RDWR);
 
-  if ((omode & O_TRUNC) && ip->type == T_FILE) {
-    itrunc(ip);
-  }
-
+  int truncate = (omode & O_TRUNC) && ip->type == T_FILE;
   iunlock(ip);
   end_op();
+
+  if (truncate) {
+    // The open file pins ip while we enter the same lock order as filewrite.
+    acquiresleep(&ip->writelock);
+    begin_op();
+    ilock(ip);
+    itrunc(ip);
+    iunlock(ip);
+    end_op();
+    releasesleep(&ip->writelock);
+  }
 
   return fd;
 }
@@ -496,6 +511,153 @@ bad:
   for (i = 0; i < NELEM(argv) && argv[i] != 0; i++)
     kfree(argv[i]);
   return -1;
+}
+
+// Caller holds dp's lock. The entry at off already has disk space.
+static void
+rewriteentry(struct inode *dp, uint off, char *name, uint inum)
+{
+  struct dirent de = {0};
+  strncpy(de.name, name, DIRSIZ);
+  de.inum = inum;
+  if (writei(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
+    panic("rename: writei");
+}
+
+// renamelock keeps existing parent links stable while we walk upward.
+// Called with no inode locks held. Root is its own parent.
+static int
+insubtree(struct inode *dir, struct inode *root)
+{
+  struct inode *cur = idup(dir);
+  while (cur != root) {
+    ilock(cur);
+    struct inode *parent = dirlookup(cur, "..", 0);
+    iunlock(cur);
+    if (parent == cur) {
+      iput(parent);
+      iput(cur);
+      return 0;
+    }
+    iput(cur);
+    if (parent == 0)
+      return 1; // Reject a move if we cannot establish its ancestry.
+    cur = parent;
+  }
+  iput(cur);
+  return 1;
+}
+
+// Caller holds renamelock. Only rename and unlink can remove the source
+// entry, so its inode and slot remain valid across the ancestor walk.
+static int
+renameat(struct inode *dp, char *oldname, struct inode *ndp, char *newname)
+{
+  uint oldoff, newoff;
+  ilock(dp);
+  struct inode *ip = dirlookup(dp, oldname, &oldoff);
+  iunlock(dp);
+  if (ip == 0)
+    return -1;
+
+  ilock(ip);
+  int isdir = ip->type == T_DIR;
+  iunlock(ip);
+  if (isdir && dp != ndp && insubtree(ndp, ip)) {
+    iput(ip);
+    return -1;
+  }
+
+  ilock(dp);
+  if (ndp != dp)
+    ilock(ndp);
+  int result = -1;
+  struct inode *target = dirlookup(ndp, newname, &newoff);
+  if (target == ip) {
+    result = 0;
+    goto done;
+  }
+  // The source parent cannot be replaced: it contains the source.
+  if (target == dp)
+    goto done;
+
+  ilock(ip);
+  if (target) {
+    ilock(target);
+    if (isdir != (target->type == T_DIR) || (isdir && !isdirempty(target)))
+      goto unlock;
+  } else if (isdir && dp != ndp && ndp->nlink >= NLINK_MAX) {
+    goto unlock;
+  }
+
+  if (target == 0 && dp == ndp) {
+    rewriteentry(dp, oldoff, newname, ip->inum);
+  } else {
+    if (target)
+      rewriteentry(ndp, newoff, newname, ip->inum);
+    else if (dirlink(ndp, newname, ip->inum) < 0)
+      goto unlock; // The only edit that can fail comes first.
+    rewriteentry(dp, oldoff, "", 0);
+  }
+
+  if (isdir) {
+    if (dp != ndp) {
+      // create() always stores "." first and ".." second.
+      rewriteentry(ip, sizeof(struct dirent), "..", ndp->inum);
+      if (target == 0) {
+        ndp->nlink++;
+        iupdate(ndp);
+      }
+    }
+    if (dp != ndp || target) {
+      dp->nlink--;
+      iupdate(dp);
+    }
+  }
+  if (target) {
+    target->nlink--;
+    iupdate(target);
+  }
+  result = 0;
+
+unlock:
+  if (target)
+    iunlock(target);
+  iunlock(ip);
+done:
+  if (ndp != dp)
+    iunlock(ndp);
+  iunlock(dp);
+  if (target)
+    iput(target);
+  iput(ip);
+  return result;
+}
+
+uint64
+sys_rename(void)
+{
+  char old[MAXPATH], new[MAXPATH], oldname[DIRSIZ], newname[DIRSIZ];
+  if (argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0)
+    return -1;
+
+  begin_op();
+  acquiresleep(&renamelock);
+  struct inode *dp = nameiparent(old, oldname);
+  struct inode *ndp = nameiparent(new, newname);
+  int result = -1;
+  if (dp && ndp && dp->dev == ndp->dev &&
+      namecmp(oldname, ".") && namecmp(oldname, "..") &&
+      namecmp(newname, ".") && namecmp(newname, "..")) {
+    result = renameat(dp, oldname, ndp, newname);
+  }
+  if (dp)
+    iput(dp);
+  if (ndp)
+    iput(ndp);
+  releasesleep(&renamelock);
+  end_op();
+  return result;
 }
 
 uint64
